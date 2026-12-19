@@ -1,4 +1,23 @@
-# ETL Data Pipeline Project with Docker
+# Pipeline ETL Docker : CSV → PostgreSQL → Metabase
+
+## Démo : lancer deux fois le même CSV
+
+Depuis la racine du dépôt, avec Docker et Docker Compose v2 :
+
+```sh
+sh tests/run-replay.sh
+```
+
+Le test utilise un [CSV synthétique de quatre lignes](tests/fixtures/retail_demo.csv) et un PostgreSQL temporaire, sans ouvrir de port sur la machine. Il ne touche pas à la base de l’installation habituelle. Il vérifie les valeurs transformées (dont `Unknown`, le client `0` et les montants calculés) en plus des nombres de lignes.
+
+| Exécution | Table brute | Table transformée | Somme des montants |
+| --- | ---: | ---: | ---: |
+| Premier chargement | 4 | 2 | 14,50 |
+| Même fichier, deuxième chargement | 4 | 2 | 14,50 |
+
+Le registre identifie les chargements par nom de source normalisé et empreinte du contenu. Un fichier identique n’est pas rechargé ; un contenu modifié est traité comme un nouveau lot. Ce n’est pas une déduplication métier entre fichiers. Pour une base chargée avec l’ancien script, utiliser une base de démo neuve ou prévoir une reprise des données : le script refuse d’ajouter un premier lot dans une table déjà remplie hors registre.
+
+## Installation complète avec Metabase
 
 
 ## Objectif du Projet
@@ -48,12 +67,11 @@ Créez un fichier .env à la racine du projet avec les informations suivantes :
   
 Ces variables seront utilisées par le conteneur PostgreSQL et le script ETL pour se connecter à la base de données.
 
-3. **Exécuter le Projet avec Docker Compose**
-4. 
+3. **Exécuter le projet avec Docker Compose**
 Pour lancer tous les services, exécutez la commande suivante :
 
 
-`docker-compose up --build`
+`docker compose up --build`
 
 
 Cette commande va construire les images Docker pour le script ETL et PostgreSQL.
@@ -99,19 +117,19 @@ Lors de la première connexion, vous devrez configurer un compte Metabase. Une f
 ## Exemple de Commandes Utiles
 Pour relancer uniquement le service loader :
 
-`docker-compose up --build loader`
+`docker compose up --build loader`
 
 Pour voir les logs d’un service (par exemple, le loader) :
 
-`docker-compose logs loader`
+`docker compose logs loader`
 
 Pour arrêter tous les services :
 
-`docker-compose down`
+`docker compose down`
 
 ## Améliorations Possibles
 Automatisation des transformations avancées : Ajouter plus de transformations pour analyser les données et générer des statistiques.
-Ajout de tests automatisés : Créer des tests pour vérifier que les données sont bien transformées avant d'être chargées.
+Ajouter d’autres cas de test, notamment la reprise après un fichier invalide.
 Support multi-fichiers : Adapter le script ETL pour gérer automatiquement plusieurs types de fichiers de données.
 
 N'hésitez pas à contribuer ou à soumettre des issues pour améliorer ce projet. Ce projet est conçu pour illustrer comment un pipeline ETL peut être mis en œuvre en utilisant une architecture Dockerisée avec PostgreSQL et Metabase.

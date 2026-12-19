@@ -1,117 +1,165 @@
+import hashlib
+import io
 import os
-import psycopg2
-import pandas as pd
-from dotenv import load_dotenv
+import re
 import time
+from pathlib import Path
 
-# Charger les variables d'environnement
-load_dotenv()
+import pandas as pd
+import psycopg2
+from dotenv import load_dotenv
+from psycopg2 import sql
+from psycopg2.extras import execute_values
 
-# Informations de connexion à la base de données
-DB_HOST = os.getenv('DWH_HOST')
-DB_PORT = os.getenv('DWH_PORT')
-DB_NAME = os.getenv('DWH_DB')
-DB_USER = os.getenv('DWH_USER')
-DB_PASSWORD = os.getenv('DWH_PASSWORD')
 
-# Fonction pour attendre que PostgreSQL soit prêt
-def wait_for_postgres(host):
+def connect():
+    params = {
+        "host": os.getenv("DWH_HOST"),
+        "port": os.getenv("DWH_PORT"),
+        "dbname": os.getenv("DWH_DB"),
+        "user": os.getenv("DWH_USER"),
+        "password": os.getenv("DWH_PASSWORD"),
+        "connect_timeout": 5,
+    }
     for attempt in range(5):
         try:
-            conn_test = psycopg2.connect(
-                host=host,
-                port=DB_PORT,
-                dbname=DB_NAME,
-                user=DB_USER,
-                password=DB_PASSWORD
+            return psycopg2.connect(**params)
+        except psycopg2.OperationalError:
+            if attempt == 4:
+                raise
+            time.sleep(2)
+
+
+def column_type(column):
+    if pd.api.types.is_bool_dtype(column):
+        return "BOOLEAN"
+    if pd.api.types.is_integer_dtype(column):
+        return "BIGINT"
+    if pd.api.types.is_float_dtype(column):
+        return "DOUBLE PRECISION"
+    return "TEXT"
+
+
+def insert_frame(cursor, table, frame):
+    names = [name.lower() for name in frame.columns]
+    if len(set(names)) != len(names) or any(
+        not name or len(name.encode("utf-8")) > 63 for name in names
+    ):
+        raise ValueError(f"Noms de colonnes ambigus ou trop longs : {table}")
+
+    cursor.execute(
+        sql.SQL("CREATE TABLE IF NOT EXISTS {} ({})").format(
+            sql.Identifier(table),
+            sql.SQL(", ").join(
+                sql.SQL("{} {}").format(sql.Identifier(name), sql.SQL(column_type(frame[original])))
+                for name, original in zip(names, frame.columns)
+            ),
+        )
+    )
+    rows = frame.astype(object).where(pd.notna(frame), None)
+    execute_values(
+        cursor,
+        sql.SQL("INSERT INTO {} ({}) VALUES %s").format(
+            sql.Identifier(table), sql.SQL(", ").join(map(sql.Identifier, names))
+        ),
+        rows.itertuples(index=False, name=None),
+        page_size=1000,
+    )
+
+
+def transform(raw):
+    required = {"CustomerID", "Description", "InvoiceDate", "Quantity", "UnitPrice"}
+    missing = required.difference(raw.columns)
+    if missing:
+        raise ValueError(f"Colonnes manquantes : {', '.join(sorted(missing))}")
+    frame = raw.copy()
+    frame["CustomerID"] = frame["CustomerID"].fillna(0)
+    frame["Description"] = frame["Description"].fillna("Unknown")
+    frame["InvoiceDate"] = pd.to_datetime(frame["InvoiceDate"], errors="coerce").dt.strftime(
+        "%Y-%m-%d %H:%M:%S"
+    )
+    frame["Quantity"] = pd.to_numeric(frame["Quantity"], errors="coerce")
+    frame["UnitPrice"] = pd.to_numeric(frame["UnitPrice"], errors="coerce")
+    frame["Total"] = frame["Quantity"] * frame["UnitPrice"]
+    return frame.loc[frame["UnitPrice"] > 0]
+
+
+def has_rows(cursor, table):
+    cursor.execute("SELECT to_regclass(%s)", (table,))
+    if cursor.fetchone()[0] is None:
+        return False
+    cursor.execute(sql.SQL("SELECT EXISTS (SELECT 1 FROM {})").format(sql.Identifier(table)))
+    return cursor.fetchone()[0]
+
+
+def load_csv(connection, path):
+    table = path.stem.lower()
+    if not re.fullmatch(r"[a-z][a-z0-9_]{0,50}", table) or table.endswith("_transformed"):
+        raise ValueError(f"Nom de fichier CSV non pris en charge : {path.name}")
+    target = f"{table}_transformed"
+    payload = path.read_bytes()
+    fingerprint = hashlib.sha256(payload).hexdigest()
+
+    # Le registre et les deux tables sont écrits dans la même transaction.
+    with connection, connection.cursor() as cursor:
+        cursor.execute(
+            """
+            INSERT INTO _etl_loaded_files (source_name, content_sha256)
+            VALUES (%s, %s)
+            ON CONFLICT DO NOTHING
+            RETURNING 1
+            """,
+            (table, fingerprint),
+        )
+        if cursor.fetchone() is None:
+            print(f"{path.name} ignoré : contenu déjà chargé.")
+            return
+
+        cursor.execute(
+            "SELECT EXISTS (SELECT 1 FROM _etl_loaded_files "
+            "WHERE source_name = %s AND content_sha256 <> %s)",
+            (table, fingerprint),
+        )
+        known_source = cursor.fetchone()[0]
+        if not known_source and (has_rows(cursor, table) or has_rows(cursor, target)):
+            raise ValueError(
+                f"Tables déjà alimentées hors registre pour {path.name}. "
+                "Utiliser une base de démo neuve ou préparer une reprise des données."
             )
-            conn_test.close()
-            print(f"{host}:5432 - acceptant les connexions")
-            return True
-        except Exception as e:
-            print(f"Erreur de connexion à PostgreSQL : {e}. Nouvelle tentative dans 5 secondes... (Tentative {attempt+1}/5)")
-        
-        time.sleep(5)
-    print("PostgreSQL n'est pas disponible après plusieurs tentatives.")
-    return False
 
-if not wait_for_postgres(DB_HOST):
-    print("Erreur: PostgreSQL n'est pas disponible après plusieurs tentatives.")
-    exit(1)
+        raw = pd.read_csv(io.BytesIO(payload))
+        cleaned = transform(raw)
+        insert_frame(cursor, table, raw)
+        insert_frame(cursor, target, cleaned)
+    print(f"{path.name} : {len(raw)} lignes brutes, {len(cleaned)} transformées.")
 
-print("Début du chargement...")
 
-# Connexion à la base de données
-conn = psycopg2.connect(
-    host=DB_HOST,
-    port=DB_PORT,
-    dbname=DB_NAME,
-    user=DB_USER,
-    password=DB_PASSWORD
-)
-cursor = conn.cursor()
+def main():
+    load_dotenv()
+    data_dir = Path(os.getenv("ETL_DATA_PATH", "/opt/Projet_Mouha/data"))
+    files = sorted(data_dir.glob("*.csv"))
+    if not files:
+        raise SystemExit(f"Aucun CSV trouvé dans {data_dir}")
+    if len({path.stem.lower() for path in files}) != len(files):
+        raise SystemExit("Deux noms de fichiers correspondent à la même table.")
 
-# Fonction pour mapper les types de données pandas à SQL
-def get_sql_type(df_col):
-    if pd.api.types.is_integer_dtype(df_col):
-        return 'INTEGER'
-    elif pd.api.types.is_float_dtype(df_col):
-        return 'REAL'
-    elif pd.api.types.is_bool_dtype(df_col):
-        return 'BOOLEAN'
-    else:
-        return 'TEXT'
+    connection = connect()
+    try:
+        with connection, connection.cursor() as cursor:
+            cursor.execute(
+                """
+                CREATE TABLE IF NOT EXISTS _etl_loaded_files (
+                    source_name TEXT NOT NULL,
+                    content_sha256 TEXT NOT NULL,
+                    PRIMARY KEY (source_name, content_sha256)
+                )
+                """
+            )
+        for path in files:
+            load_csv(connection, path)
+    finally:
+        connection.close()
 
-# Chemin des fichiers CSV
-data_path = '/opt/Projet_Mouha/data'
 
-# Parcourir tous les fichiers CSV dans le dossier
-for filename in os.listdir(data_path):
-    if filename.endswith('.csv'):
-        file_path = os.path.join(data_path, filename)
-        table_name = os.path.splitext(filename)[0]
-        transformed_table_name = f"{table_name}_transformed"
-        
-        # Charger les données dans un DataFrame
-        df = pd.read_csv(file_path)
-        
-        # === Création de la table de base ===
-        columns = df.columns
-        columns_definition = ', '.join([f"{col} {get_sql_type(df[col])}" for col in columns])
-        
-        create_table_query = f"CREATE TABLE IF NOT EXISTS {table_name} ({columns_definition});"
-        cursor.execute(create_table_query)
-        conn.commit()
-        
-        for index, row in df.iterrows():
-            placeholders = ', '.join(['%s'] * len(row))
-            insert_query = f"INSERT INTO {table_name} VALUES ({placeholders});"
-            cursor.execute(insert_query, tuple(row))
-        conn.commit()
-        print(f"Table {table_name} (données brutes) créée avec succès")
-
-        # === Transformations ===
-        df.fillna({'CustomerID': 0, 'Description': 'Unknown'}, inplace=True)
-        df['InvoiceDate'] = pd.to_datetime(df['InvoiceDate'], errors='coerce')
-        df['Total'] = df['Quantity'] * df['UnitPrice']
-        df = df[df['UnitPrice'] > 0]
-        
-        # === Création de la table transformée ===
-        transformed_columns = df.columns
-        transformed_columns_definition = ', '.join([f"{col} {get_sql_type(df[col])}" for col in transformed_columns])
-        
-        create_transformed_table_query = f"CREATE TABLE IF NOT EXISTS {transformed_table_name} ({transformed_columns_definition});"
-        cursor.execute(create_transformed_table_query)
-        conn.commit()
-        
-        for index, row in df.iterrows():
-            placeholders = ', '.join(['%s'] * len(row))
-            insert_query = f"INSERT INTO {transformed_table_name} VALUES ({placeholders});"
-            cursor.execute(insert_query, tuple(row))
-        conn.commit()
-        
-        print(f"Table {transformed_table_name} (données transformées) créée avec succès")
-
-# Fermer la connexion
-cursor.close()
-conn.close()
+if __name__ == "__main__":
+    main()

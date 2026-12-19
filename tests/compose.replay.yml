@@ -1,0 +1,30 @@
+services:
+  warehouse:
+    image: postgres:15
+    environment:
+      POSTGRES_USER: etl_demo
+      POSTGRES_DB: etl_demo
+      POSTGRES_PASSWORD: ${REPLAY_PASSWORD:?Use sh tests/run-replay.sh}
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "etl_demo", "-d", "etl_demo"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  replay:
+    build:
+      context: ..
+      dockerfile: containers/Dockerfile
+    depends_on:
+      warehouse:
+        condition: service_healthy
+    environment:
+      DWH_HOST: warehouse
+      DWH_PORT: "5432"
+      DWH_DB: etl_demo
+      DWH_USER: etl_demo
+      DWH_PASSWORD: ${REPLAY_PASSWORD:?Use sh tests/run-replay.sh}
+      ETL_DATA_PATH: /fixtures
+    volumes:
+      - ./fixtures:/fixtures:ro
+    command: ["python", "tests/check_replay.py"]

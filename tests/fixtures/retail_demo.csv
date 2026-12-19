@@ -1,0 +1,5 @@
+InvoiceNo,Description,Quantity,InvoiceDate,UnitPrice,CustomerID
+100,Lampe,2,2026-01-03 10:00:00,5,12001
+101,,3,2026-01-03 11:00:00,1.5,
+102,Retour,1,2026-01-04 10:00:00,-2,12002
+103,Prix absent,1,2026-01-05 10:00:00,,12003
