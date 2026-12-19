@@ -1,0 +1,26 @@
+name: ETL replay test
+
+on:
+  push:
+    branches: [review/etl-replay]
+  pull_request:
+    paths:
+      - "src/**"
+      - "tests/**"
+      - "requirements.txt"
+      - "containers/Dockerfile"
+      - ".dockerignore"
+      - ".github/workflows/test-etl-replay.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: sh tests/run-replay.sh
